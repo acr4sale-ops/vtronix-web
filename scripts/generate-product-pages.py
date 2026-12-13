@@ -4,6 +4,7 @@ Generates static product detail pages under product-page/<slug>.html (served at
 /product-page/<slug>, matching the live www.vtronix.com URLs) from PRODUCTS below.
 Run from anywhere: python3 scripts/generate-product-pages.py
 """
+import html
 import os
 import re
 import sys
@@ -12,6 +13,12 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "scripts"))
 from _seo import HOST, ORGANIZATION, head_tags, jsonld_script  # noqa: E402
 from _product_seo import CAT_LABELS, product_description, product_title  # noqa: E402
+from _product_copy import (  # noqa: E402
+    PASSES_WORD_COUNT,
+    manufacturer_name,
+    product_copy_html,
+    product_copy_plain,
+)
 
 
 def _discontinued_skus():
@@ -1100,6 +1107,8 @@ TEMPLATE = """<!doctype html>
 
 {docs}
 
+{copy}
+
 {guide}
           <a class="btn btn-light" href="/contact-us"><span>Request a Quote</span><span class="arrow">&rarr;</span></a>
         </div>
@@ -1154,9 +1163,12 @@ TEMPLATE = """<!doctype html>
 
 def build_body(p):
     if p["features"]:
-        items = "\n".join('          <li>{}</li>'.format(f) for f in p["features"])
+        items = "\n".join('          <li>{}</li>'.format(html.escape(f)) for f in p["features"])
         return '        <p class="section-label">Features</p>\n        <ul class="feature-list">\n{}\n        </ul>'.format(items)
-    return '        <p class="lead" style="margin-bottom:28px; color:#444;">{}</p>'.format(p["description"] or "")
+    text = (p.get("description") or "").strip()
+    if not text:
+        return ""
+    return '        <p class="lead" style="margin-bottom:28px; color:#444;">{}</p>'.format(html.escape(text))
 
 
 CATEGORIES = [
@@ -1228,27 +1240,47 @@ def _page_description(p):
     return ""
 
 
-def product_jsonld(p):
+def product_jsonld(p, discontinued, products):
     url = HOST + "/product-page/" + p["slug"]
+    # `brand` on the catalog record is often a line label (for example
+    # "Temperature Controls"). Product.brand is the manufacturer.
     product = {
         "@type": "Product",
         "name": p["sku"],
         "sku": p["sku"],
+        "mpn": p["sku"],
         "url": url,
-        "brand": {"@type": "Brand", "name": p["brand"]},
+        "brand": {"@type": "Brand", "name": manufacturer_name(p["brand"])},
         "category": CAT_LABELS[p["cat_query"]],
     }
     if p.get("image"):
         product["image"] = HOST + "/assets/img/products/" + p["image"]
-    description = _page_description(p)
-    if description:
-        product["description"] = description
+    description_parts = []
+    short = _page_description(p)
+    if short:
+        description_parts.append(short)
+    long_copy = product_copy_plain(p, products, discontinued)
+    if long_copy and long_copy not in (short or ""):
+        description_parts.append(long_copy)
+    if description_parts:
+        product["description"] = " ".join(description_parts)
     features = [f.strip() for f in p.get("features") or [] if f.strip()]
     if features:
         product["additionalProperty"] = [
             {"@type": "PropertyValue", "name": "Feature", "value": feature}
             for feature in features
         ]
+    # Quote-only catalog: no list price is stored, so the Offer has no price
+    # and no rating. Discontinued models use the catalog flag for availability.
+    offer = {
+        "@type": "Offer",
+        "url": url,
+        "seller": {"@id": HOST + "/#organization"},
+        "businessFunction": "http://purl.org/goodrelations/v1#Sell",
+    }
+    if discontinued:
+        offer["availability"] = "https://schema.org/Discontinued"
+    product["offers"] = offer
     crumbs = {
         "@type": "BreadcrumbList",
         "itemListElement": [
@@ -1324,11 +1356,22 @@ def guide_note(slug):
     return ""
 
 
+def _copy_words(fragment):
+    text = re.sub(r"<[^>]+>", " ", fragment or "")
+    return len(text.split())
+
+
 def main():
     os.makedirs(OUT_DIR, exist_ok=True)
     discontinued = _discontinued_skus()
     for p in PRODUCTS:
-        html = TEMPLATE.format(
+        is_discontinued = p["sku"] in discontinued or bool(p.get("discontinued"))
+        copy = product_copy_html(p, PRODUCTS, is_discontinued)
+        if p["slug"] not in PASSES_WORD_COUNT and _copy_words(copy) < 200:
+            raise SystemExit(
+                "{} product copy is {} words".format(p["sku"], _copy_words(copy))
+            )
+        html_page = TEMPLATE.format(
             head=head_tags(
                 "/product-page/" + p["slug"],
                 product_title(p, p["sku"] in discontinued),
@@ -1336,19 +1379,20 @@ def main():
                 og_type="product",
                 image="/assets/img/products/" + p["image"] if p.get("image") else None,
             ),
-            jsonld=product_jsonld(p),
-            sku=p["sku"],
-            brand=p["brand"],
+            jsonld=product_jsonld(p, is_discontinued, PRODUCTS),
+            sku=html.escape(p["sku"]),
+            brand=html.escape(p["brand"]),
             cat_query=p["cat_query"],
             body=build_body(p),
             docs=build_docs(p),
+            copy=copy,
             sidebar=build_sidebar(p),
             media=build_media(p),
             guide=guide_note(p["slug"]),
         )
         out_path = os.path.join(OUT_DIR, p["slug"] + ".html")
         with open(out_path, "w") as f:
-            f.write(html)
+            f.write(html_page)
         print("wrote", out_path)
 
 
